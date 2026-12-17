@@ -55,7 +55,8 @@ local function qf_item(row)
     local waits = #row.open_blockers > 0 and (' (waits on %s)'):format(table.concat(row.open_blockers, ', ')) or ''
     text = ('wave %d | %s%s%s'):format(row.wave, text, row.outside and ' [another project]' or '', waits)
   end
-  local item = { text = text }
+  -- The slug lets <CR> in the quickfix window act on the row (see open_row).
+  local item = { text = text, user_data = get('slug') and { slug = row.slug } or nil }
   if get('uri') then
     item.filename = vim.uri_to_fname(row.uri)
     item.lnum = get('line') or 1
@@ -63,7 +64,9 @@ local function qf_item(row)
   return item
 end
 
-local function show_list(command, result)
+local open_row -- defined below, once the commands it runs exist
+
+local function show_list(command, result, uri)
   local rows = result
   if not vim.islist(result) then
     rows = {}
@@ -71,8 +74,13 @@ local function show_list(command, result)
       vim.list_extend(rows, result[key] or {})
     end
   end
-  vim.fn.setqflist({}, ' ', { title = command, items = vim.tbl_map(qf_item, rows) })
+  vim.fn.setqflist({}, ' ', {
+    title = command, items = vim.tbl_map(qf_item, rows), context = { witan_uri = uri },
+  })
   vim.cmd.copen()
+  vim.keymap.set('n', '<CR>', open_row, {
+    buffer = true, desc = 'witan: open project tasks, run a task, or jump to the location',
+  })
 end
 
 local function exec(c, command, arguments, on_result)
@@ -130,11 +138,36 @@ local function run_spec(c, spec, uri)
   end
 end
 
+local function run(command, slug, uri)
+  local c = client(uri)
+  exec(c, command, { { slug = slug, uri = uri } }, function(spec) run_spec(c, spec, uri) end)
+end
+
 local function launch(command)
-  return function(opts)
-    local uri = here()
-    local c = client(uri)
-    exec(c, command, { { slug = opts.args, uri = uri } }, function(spec) run_spec(c, spec, uri) end)
+  return function(opts) run(command, opts.args, here()) end
+end
+
+local function waves(project, uri)
+  exec(client(uri), 'witan.listProjectTasks', { { uri = uri, project = project } },
+    function(result) show_list('witan.listProjectTasks', result, uri) end)
+end
+
+-- <CR> in the quickfix window: a project row lists its tasks by wave, a task
+-- row runs the task after a yes/no prompt, and anything else (a file
+-- location, or a list that is not witan's) keeps the default jump.
+open_row = function()
+  local idx = vim.fn.line('.')
+  local entry = vim.fn.getqflist({ idx = idx, items = 1 }).items[1]
+  local slug = entry and type(entry.user_data) == 'table' and entry.user_data.slug
+  if not slug or (entry.valid == 1 and entry.bufnr ~= 0) then
+    return vim.cmd(idx .. 'cc')
+  end
+  local ctx = vim.fn.getqflist({ context = 1 }).context
+  local uri = type(ctx) == 'table' and ctx.witan_uri or vim.uri_from_fname(vim.fn.getcwd())
+  if vim.startswith(slug, 'wp-') then
+    waves(slug, uri)
+  elseif vim.fn.confirm(('Run task %s?'):format(slug), '&Yes\n&No', 2) == 1 then
+    run('witan.runTask', slug, uri)
   end
 end
 
@@ -143,8 +176,10 @@ for _, name in ipairs(LISTS) do
   -- Lenses and code actions run their command through these, so the rows
   -- land in quickfix instead of being dropped by the default handler.
   commands[name] = function(cmd, ctx)
+    local arg = cmd.arguments and cmd.arguments[1]
+    local uri = type(arg) == 'table' and arg.uri or nil
     exec(vim.lsp.get_client_by_id(ctx.client_id), cmd.command, cmd.arguments,
-      function(result) show_list(cmd.command, result) end)
+      function(result) show_list(cmd.command, result, uri) end)
   end
 end
 
@@ -170,7 +205,7 @@ local function list(command)
     elseif opts.args ~= '' then
       args.scope = opts.args
     end
-    exec(client(uri), command, { args }, function(result) show_list(command, result) end)
+    exec(client(uri), command, { args }, function(result) show_list(command, result, uri) end)
   end
 end
 local scoped = {
@@ -183,10 +218,7 @@ vim.api.nvim_create_user_command('WitanReady', list('witan.listReadyTasks'), sco
 vim.api.nvim_create_user_command('WitanProjects', list('witan.listProjects'), scoped)
 vim.api.nvim_create_user_command('WitanMyWork', list('witan.listMyWork'), scoped)
 vim.api.nvim_create_user_command('WitanStaleRefs', list('witan.listStaleRefs'), {})
-vim.api.nvim_create_user_command('WitanWaves', function(opts)
-  local uri = here()
-  exec(client(uri), 'witan.listProjectTasks', { { uri = uri, project = opts.args } },
-    function(result) show_list('witan.listProjectTasks', result) end)
-end, { nargs = 1 })
+vim.api.nvim_create_user_command('WitanWaves', function(opts) waves(opts.args, here()) end,
+  { nargs = 1 })
 vim.api.nvim_create_user_command('WitanRunTask', launch('witan.runTask'), { nargs = 1 })
 vim.api.nvim_create_user_command('WitanRunProject', launch('witan.runProject'), { nargs = 1 })
