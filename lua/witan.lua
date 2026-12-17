@@ -27,7 +27,21 @@ local function client(uri)
     end
   end
   if best then return best end
-  error('witan: no witan server has a workspace folder holding ' .. path)
+
+  -- vim.lsp.enable() starts clients for named buffers. A fresh `nvim` opened
+  -- in a repository has only [No Name], so start the cwd's client on demand.
+  local root = vim.fs.root(path, { '.git' })
+  if not root then error('witan: no git workspace contains ' .. path) end
+  local config = vim.deepcopy(vim.lsp.config.witan)
+  config.root_dir = root
+  local id = vim.lsp.start(config, { bufnr = vim.api.nvim_get_current_buf() })
+  local started = id and vim.lsp.get_client_by_id(id)
+  if not started then error('witan: could not start a server for ' .. root) end
+  -- The server routes commands by negotiated workspace folders. An explicit
+  -- vim.lsp.start() from an unnamed buffer sets root_dir but does not announce
+  -- the folder to the server, so exec() adds it once initialization completes.
+  started._witan_workspace_folder_pending = { name = root, uri = vim.uri_from_fname(root) }
+  return started
 end
 
 -- One quickfix item per row: a file location when the row has one.
@@ -62,13 +76,33 @@ local function show_list(command, result)
 end
 
 local function exec(c, command, arguments, on_result)
-  c:request('workspace/executeCommand', { command = command, arguments = arguments },
-    function(err, result)
-      if err then
-        return vim.notify(command .. ': ' .. err.message, vim.log.levels.ERROR)
+  local attempts = 0
+  local function request_when_ready()
+    if c:is_stopped() then
+      return vim.notify('witan: server stopped before ' .. command, vim.log.levels.ERROR)
+    end
+    if not c.initialized then
+      attempts = attempts + 1
+      if attempts > 500 then
+        return vim.notify('witan: timed out waiting for server before ' .. command, vim.log.levels.ERROR)
       end
-      on_result(result)
-    end)
+      return vim.defer_fn(request_when_ready, 10)
+    end
+    if c._witan_workspace_folder_pending then
+      c:notify('workspace/didChangeWorkspaceFolders', {
+        event = { added = { c._witan_workspace_folder_pending }, removed = {} },
+      })
+      c._witan_workspace_folder_pending = nil
+    end
+    c:request('workspace/executeCommand', { command = command, arguments = arguments },
+      function(err, result)
+        if err then
+          return vim.notify(command .. ': ' .. err.message, vim.log.levels.ERROR)
+        end
+        on_result(result)
+      end)
+  end
+  request_when_ready()
 end
 
 -- Run a launch spec in a terminal, per ADR 0012's launch contract.
@@ -116,6 +150,9 @@ end
 
 vim.lsp.config('witan', {
   cmd = { 'witan', 'lsp' },
+  -- Let Witan select production vs personal from the workspace path, rather
+  -- than inheriting a shell-wide WITAN_TARGET into every Neovim server.
+  cmd_env = { WITAN_TARGET = '' },
   root_markers = { '.git' },
   commands = commands,
 })
